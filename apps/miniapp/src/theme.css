@@ -1,0 +1,492 @@
+/*
+ * Тема ARTAX. Цвета взяты с логотипа: тёмный графит, жёлтый такси, серебро.
+ * Дизайн ещё не утверждён, поэтому всё держится на переменных —
+ * перекрасить приложение можно правкой одного блока :root.
+ */
+:root {
+  --bg: #16181d;
+  --surface: #1e2126;
+  --surface-2: #262a31;
+  --border: #32373f;
+
+  --accent: #f5ce00;
+  --accent-pressed: #d9b600;
+  --accent-ink: #16181d;
+
+  --silver: #c9cdd4;
+  --text: #f2f4f7;
+  --text-muted: #9aa1ac;
+
+  --ok: #3ecf8e;
+  --warn: #f0a93b;
+  --danger: #f05b5b;
+
+  --radius: 16px;
+  --radius-sm: 10px;
+  --gap: 16px;
+
+  --nav-height: 64px;
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-top: env(safe-area-inset-top, 0px);
+}
+
+/* Светлая тема Telegram: сохраняем жёлтый, меняем фон. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) {
+    --bg: #f4f5f7;
+    --surface: #ffffff;
+    --surface-2: #f0f1f4;
+    --border: #e1e4e9;
+    --text: #16181d;
+    --text-muted: #6b7280;
+    --silver: #4b5563;
+  }
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans Armenian', sans-serif;
+  font-size: 16px;
+  line-height: 1.4;
+  overscroll-behavior-y: none;
+}
+
+.app {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  /* Установленный на iPhone сайт рисуется под часами и батареей —
+     отодвигаем содержимое ниже системной полосы. В Telegram и в обычном
+     браузере отступ нулевой. */
+  padding-top: var(--safe-top);
+}
+
+/* Экран входа на сайт: без нижнего меню, и прижатый к самому верху
+   он выглядит обрезанным — опускаем. */
+/* На сайте (не в Telegram) сверху нет шапки Telegram, и экраны
+   начинались вплотную к краю — даём воздух. */
+:root[data-web='true'] .screen:not(.screen--login) {
+  padding-top: calc(var(--gap) * 2.5);
+}
+
+.screen.screen--login {
+  padding-top: max(48px, 8vh);
+  padding-bottom: calc(var(--gap) * 2 + var(--safe-bottom));
+}
+
+.screen {
+  flex: 1;
+  padding: var(--gap) var(--gap) calc(var(--nav-height) + var(--safe-bottom) + var(--gap));
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
+
+/* ── Карточки ───────────────────────────────────────────────────────────── */
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--gap);
+}
+
+.card--hero {
+  background: linear-gradient(160deg, var(--surface-2), var(--surface));
+  text-align: center;
+  padding: 24px var(--gap);
+}
+
+.hero__label {
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+.hero__amount {
+  font-size: 40px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 6px 0 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hero__note {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.row + .row {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.row__label {
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+.row__value {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.section-title {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin: 4px 0 -4px;
+}
+
+/* ── Кнопки ─────────────────────────────────────────────────────────────── */
+
+.btn {
+  appearance: none;
+  border: none;
+  /* Кнопкой бывает и ссылка: «Позвонить» и WhatsApp — это href, иначе их
+     нельзя открыть в звонилке и в приложении. Выглядеть они должны так же. */
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  text-align: center;
+  text-decoration: none;
+  border-radius: var(--radius-sm);
+  padding: 14px 18px;
+  font-size: 16px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.btn--primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  width: 100%;
+}
+
+.btn--primary:active {
+  background: var(--accent-pressed);
+}
+
+.btn--secondary {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  width: 100%;
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-group {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* В группе кнопки стоят в ряд: ширину на весь экран берёт только
+   одиночная кнопка-действие. */
+.btn-group .btn {
+  flex: 1 1 0;
+  width: auto;
+  padding: 12px 10px;
+  font-size: 15px;
+}
+
+.chip {
+  flex: 1 1 calc(33% - 8px);
+  min-width: 86px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 12px 8px;
+  font-size: 15px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.chip[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* ── Поля ───────────────────────────────────────────────────────────────── */
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field__label {
+  font-size: 14px;
+  color: var(--text-muted);
+}
+
+.input {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  padding: 14px;
+  font-size: 18px;
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+  width: 100%;
+}
+
+.input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* ── Служебные блоки ────────────────────────────────────────────────────── */
+
+.banner {
+  background: color-mix(in srgb, var(--warn) 16%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  font-size: 14px;
+}
+
+.banner--error {
+  background: color-mix(in srgb, var(--danger) 16%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+}
+
+.muted {
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+.progress {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.progress__fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 0.3s ease;
+}
+
+.badge {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+
+.badge--ok {
+  background: color-mix(in srgb, var(--ok) 20%, transparent);
+  color: var(--ok);
+}
+
+.badge--warn {
+  background: color-mix(in srgb, var(--warn) 20%, transparent);
+  color: var(--warn);
+}
+
+.badge--danger {
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+  color: var(--danger);
+}
+
+/* ── Нижнее меню ────────────────────────────────────────────────────────── */
+
+.nav {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: calc(var(--nav-height) + var(--safe-bottom));
+  padding-bottom: var(--safe-bottom);
+  display: flex;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+
+.nav__item {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.nav__item[aria-current='true'] {
+  color: var(--accent);
+}
+
+.nav__icon {
+  font-size: 20px;
+  line-height: 1;
+}
+
+/* ── Экран-заглушка и загрузка ──────────────────────────────────────────── */
+
+.center {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  text-align: center;
+  padding: 32px 24px;
+}
+
+.spinner {
+  width: 28px;
+  height: 28px;
+  border: 3px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.logo {
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: var(--accent);
+}
+
+/* ── Доска объявлений ─────────────────────────────────────────────────── */
+
+.tabs-row {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.tabs-row__item {
+  flex: 1;
+  padding: 10px 8px;
+  border: none;
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text-muted);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tabs-row__item[aria-current='true'] {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.listing__photos {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  /* Прокрутка пальцем по горизонтали без полосы: её на телефоне всё равно нет. */
+  scrollbar-width: none;
+  margin: -4px 0 8px;
+  padding: 4px 0;
+}
+
+.listing__photos::-webkit-scrollbar {
+  display: none;
+}
+
+.listing__photo {
+  width: 120px;
+  height: 90px;
+  flex: 0 0 auto;
+  border-radius: 10px;
+  object-fit: cover;
+  background: var(--border);
+}
+
+.listing__title {
+  font-weight: 700;
+  margin-bottom: 2px;
+}
+
+.listing__price {
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.listing__terms {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.photo-slot {
+  position: relative;
+  width: 88px;
+  height: 66px;
+  border-radius: 10px;
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.photo-slot img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.photo-slot__remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  line-height: 1;
+  cursor: pointer;
+}

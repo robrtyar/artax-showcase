@@ -1,0 +1,32 @@
+{
+  "name": "artax",
+  "private": true,
+  "version": "0.1.0",
+  "description": "ARTAX — Telegram mini app for a taxi fleet: driver app, car owner, admin panel",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n api,miniapp,admin -c yellow,green,blue \"npm run dev -w @artax/api\" \"npm run dev -w @artax/miniapp\" \"npm run dev -w @artax/admin\"",
+    "build": "npm run build -w @artax/shared && npm run build -w @artax/api && npm run build -w @artax/miniapp && npm run build -w @artax/admin",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "db:generate": "npm run db:generate -w @artax/api",
+    "db:migrate": "npm run db:migrate -w @artax/api",
+    "db:seed": "npm run db:seed -w @artax/api",
+    "db:studio": "npm run db:studio -w @artax/api",
+    "fleet:check": "npm run fleet:check -w @artax/api",
+    "bot:check": "npm run bot:check -w @artax/api",
+    "db:verify": "npm run db:verify -w @artax/api",
+    "build:demo": "node scripts/build-demo.mjs"
+  },
+  "devDependencies": {
+    "concurrently": "8.2.2",
+    "typescript": "5.6.3"
+  },
+  "engines": {
+    "node": ">=20.11"
+  }
+}

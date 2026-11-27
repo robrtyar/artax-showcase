@@ -1,0 +1,1273 @@
+// ARTAX — схема данных.
+//
+// Принципы, заданные ТЗ и проведённые через всю схему:
+//  • Деньги и бонусы считаются раздельно: у записи журнала есть wallet (MONEY | BONUS).
+//  • Суммы — целые драмы (Int). Проценты — basis points (350 = 3,5%).
+//  • Каждое действие с деньгами, бонусами и реквизитами попадает в AuditLog;
+//    записи нельзя менять и удалять — это запрещено триггером в миграции.
+//  • Денежные операции идемпотентны: у Payout, RentPayment и LedgerEntry
+//    есть idempotencyKey с уникальным индексом.
+//  • Данные Fleet кэшируются (lastBalance, Order, DriverDay), чтобы приложение
+//    не ломалось, когда платформа молчит.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  /// Рабочее подключение приложения. У Supabase это Session pooler, порт 5432.
+  url       = env("DATABASE_URL")
+  /// Подключение для миграций. Через транзакционный пулер (порт 6543) Prisma
+  /// их выполнить не может, поэтому здесь всегда сессионное подключение.
+  /// Если пулера нет (свой Postgres), сюда пишется та же строка.
+  directUrl = env("DIRECT_URL")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Люди и роли
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum Role {
+  DRIVER
+  CAR_OWNER
+  OPERATOR
+  PARK_OWNER
+}
+
+enum Locale {
+  hy
+  ru
+  en
+}
+
+/// Пользователь Telegram: водитель и/или владелец машины.
+/// Операторы и владелец парка живут отдельно — в AdminUser.
+model User {
+  id               String   @id @default(cuid())
+  telegramId       BigInt   @unique
+  telegramUsername String?
+  firstName        String
+  lastName         String?
+  /// Телефон из Telegram, нормализованный (+374…).
+  phone            String?
+  phoneHash        String?
+  locale           Locale   @default(hy)
+  isBlocked        Boolean  @default(false)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  roles                   UserRole[]
+  driver                  Driver?
+  carOwner                CarOwner?
+  applications            Application[]
+  notifications           Notification[]
+  notificationPreferences NotificationPreference[]
+  uploads                 MediaFile[]
+  listings                Listing[]
+  listingReports          ListingReport[]
+  webLoginCodes           WebLoginCode[]
+
+  @@index([phoneHash])
+  @@map("users")
+}
+
+model UserRole {
+  userId String
+  role   Role
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, role])
+  @@map("user_roles")
+}
+
+enum DriverStatus {
+  PENDING_REVIEW
+  NEEDS_FIX
+  PENDING_LINK
+  ACTIVE
+  BLOCKED
+  FIRED
+}
+
+/// Профиль водителя. Создаётся при регистрации или при импорте из Fleet.
+/// Уволенные не удаляются: их данные нужны для проверки рефералов (раздел 6 ТЗ).
+model Driver {
+  id            String       @id @default(cuid())
+  /// Пусто, пока Telegram не привязан (водителя завели из Fleet, а он ещё не зашёл).
+  userId        String?      @unique
+  /// ID профиля во Fleet. Пусто, пока оператор не подключил водителя.
+  fleetDriverId String?      @unique
+  status        DriverStatus @default(PENDING_REVIEW)
+
+  firstName  String
+  lastName   String
+  middleName String?
+  phone      String
+  /// SHA-256 от нормализованного телефона — поиск совпадений без расшифровки.
+  phoneHash  String
+
+  /// Номер для входа, если Telegram у водителя на другом номере, чем во Fleet.
+  /// Задаёт оператор после звонка; пока он задан, вход — только с него.
+  loginPhone     String?
+  loginPhoneHash String?
+
+  /// Номер ВУ зашифрован (AES-256-GCM, DATA_ENCRYPTION_KEY); хэш — для поиска дублей.
+  licenseEncrypted String?
+  licenseHash      String?
+
+  /// Когда подключён во Fleet — от этой даты считается стаж.
+  hiredAt DateTime?
+  firedAt DateTime?
+
+  /// Личный реферальный код водителя.
+  referralCode String   @unique
+  /// Кто его пригласил (связь подтверждается после подключения во Fleet).
+  referredById String?
+  referredBy   Driver?  @relation("DriverReferral", fields: [referredById], references: [id])
+  invited      Driver[] @relation("DriverReferral")
+
+  /// Последний известный баланс во Fleet и время обновления (раздел 11 ТЗ).
+  lastBalance   Int       @default(0)
+  lastBalanceAt DateTime?
+
+  carId String?
+  car   Car?    @relation(fields: [carId], references: [id])
+
+  /// Условия работы во Fleet: от них зависит ставка комиссии парка.
+  workRuleId String?
+  workRule   WorkRule? @relation(fields: [workRuleId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user                User?              @relation(fields: [userId], references: [id])
+  payoutAccounts      PayoutAccount[]
+  payouts             Payout[]
+  bonuses             Bonus[]
+  ledgerEntries       LedgerEntry[]
+  orders              Order[]
+  days                DriverDay[]
+  fleetTxs            FleetTransaction[]
+  rentContracts       RentContract[]
+  rentPayments        RentPayment[]
+  ratingResults       RatingResult[]
+  raceInvites         RaceInvite[]
+  raceWins            RaceEvent[]        @relation("RaceWinner")
+  referralsAsReferrer Referral[]         @relation("ReferralReferrer")
+  referralAsFriend    Referral?          @relation("ReferralFriend")
+  handovers           Handover[]
+
+  @@index([status])
+  @@index([phoneHash])
+  @@index([loginPhoneHash])
+  @@index([licenseHash])
+  @@map("drivers")
+}
+
+/// Владелец машины. Оператор заводит его заранее; вход по номеру телефона.
+model CarOwner {
+  id        String   @id @default(cuid())
+  userId    String?  @unique
+  fullName  String
+  phone     String
+  phoneHash String
+  note      String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user          User?          @relation(fields: [userId], references: [id])
+  cars          Car[]
+  rentContracts RentContract[]
+  payouts       OwnerPayout[]
+  ledgerEntries LedgerEntry[]
+
+  @@index([phoneHash])
+  @@map("car_owners")
+}
+
+model Car {
+  id         String    @id @default(cuid())
+  brand      String
+  model      String
+  year       Int
+  /// Госномер без пробелов, в верхнем регистре.
+  plate      String    @unique
+  fleetCarId String?   @unique
+  ownerId    String?
+  owner      CarOwner? @relation(fields: [ownerId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  drivers       Driver[]
+  rentContracts RentContract[]
+  orders        Order[]
+
+  @@map("cars")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Реквизиты для выплат
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum PayoutProviderKind {
+  IDRAM
+}
+
+/// Реквизиты водителя. Меняет только оператор после звонка, с комментарием
+/// (раздел 2 ТЗ). Старые записи не удаляются — это история.
+model PayoutAccount {
+  id       String             @id @default(cuid())
+  driverId String
+  provider PayoutProviderKind @default(IDRAM)
+
+  /// Номер кошелька зашифрован; водителю показывается accountMasked.
+  accountEncrypted String
+  accountHash      String
+  accountMasked    String
+
+  isActive  Boolean   @default(true)
+  /// Обязательный комментарий оператора при смене (кто звонил, что подтвердил).
+  comment   String?
+  createdAt DateTime  @default(now())
+  revokedAt DateTime?
+
+  createdByAdminId String?
+  createdByAdmin   AdminUser? @relation(fields: [createdByAdminId], references: [id])
+
+  driver  Driver   @relation(fields: [driverId], references: [id])
+  payouts Payout[]
+
+  @@index([driverId, isActive])
+  @@index([accountHash])
+  @@map("payout_accounts")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Анкеты и привязки
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum ApplicationKind {
+  REGISTRATION
+  TELEGRAM_LINK
+}
+
+enum ApplicationStatus {
+  PENDING
+  NEEDS_FIX
+  APPROVED
+  REJECTED
+}
+
+model Application {
+  id     String            @id @default(cuid())
+  kind   ApplicationKind
+  status ApplicationStatus @default(PENDING)
+  userId String
+  user   User              @relation(fields: [userId], references: [id])
+
+  /// Анкета целиком, как её заполнил водитель (поля из раздела 2 ТЗ).
+  payload Json
+
+  /// Для заявки «Привязать Telegram»: номер и госномер, названные водителем.
+  claimedPhone String?
+  claimedPlate String?
+
+  /// Водитель, которого оператор сопоставил с заявкой.
+  matchedDriverId String?
+
+  reviewedByAdminId String?
+  reviewedByAdmin   AdminUser? @relation(fields: [reviewedByAdminId], references: [id])
+  reviewedAt        DateTime?
+  /// Причина, которую видит водитель на экране «Нужно исправить».
+  reason            String?
+  /// Отметка «позвонил, подтвердил» (раздел 9 ТЗ).
+  callConfirmedAt   DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, kind])
+  @@map("applications")
+}
+
+enum MediaPurpose {
+  DRIVER_LICENSE
+  CAR_REGISTRATION
+  CAR_HANDOVER
+  RENT_CONTRACT
+  OTHER
+}
+
+model MediaFile {
+  id           String       @id @default(cuid())
+  /// Путь в хранилище. Файлы документов отдаются только операторам.
+  storageKey   String       @unique
+  mimeType     String
+  sizeBytes    Int
+  purpose      MediaPurpose @default(OTHER)
+  uploadedById String?
+  uploadedBy   User?        @relation(fields: [uploadedById], references: [id])
+  createdAt    DateTime     @default(now())
+
+  handoverId String?
+  handover   Handover? @relation(fields: [handoverId], references: [id])
+
+  @@map("media_files")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Данные из Fleet
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Завершённые и отменённые заказы. Основа рейтинга, рефералов и шкалы заработка.
+model Order {
+  id           String  @id @default(cuid())
+  fleetOrderId String  @unique
+  driverId     String
+  driver       Driver  @relation(fields: [driverId], references: [id])
+  carId        String?
+  car          Car?    @relation(fields: [carId], references: [id])
+
+  completedAt       DateTime?
+  status            String
+  /// Стоимость поездки.
+  price             Int       @default(0)
+  /// Комиссия парка с этого заказа — из неё считается реферальный бонус.
+  parkCommission    Int       @default(0)
+  /// Фиксированные комиссии в реферальный бонус не входят (пункт ТЗ 6.3).
+  isFixedCommission Boolean   @default(false)
+  tariff            String?
+  /// Оценка пассажира, если Fleet её отдаёт.
+  rating            Float?
+  hasComplaint      Boolean   @default(false)
+  isCancelled       Boolean   @default(false)
+
+  raw       Json?
+  createdAt DateTime @default(now())
+
+  @@index([driverId, completedAt])
+  @@index([completedAt])
+  @@map("orders")
+}
+
+/// Суточный срез по водителю: часы на линии и заказы.
+/// Нужен кабинету владельца машины и делению на лиги.
+model DriverDay {
+  id            String   @id @default(cuid())
+  driverId      String
+  driver        Driver   @relation(fields: [driverId], references: [id])
+  /// Дата в часовом поясе парка (Asia/Yerevan).
+  date          DateTime @db.Date
+  onlineMinutes Int      @default(0)
+  ordersCount   Int      @default(0)
+  earnings      Int      @default(0)
+  avgRating     Float?
+  updatedAt     DateTime @updatedAt
+
+  @@unique([driverId, date])
+  @@index([date])
+  @@map("driver_days")
+}
+
+/// Транзакции Fleet — для сверки списаний и начислений.
+model FleetTransaction {
+  id         String   @id @default(cuid())
+  fleetTxId  String   @unique
+  driverId   String
+  driver     Driver   @relation(fields: [driverId], references: [id])
+  amount     Int
+  category   String?
+  happenedAt DateTime
+  raw        Json?
+  createdAt  DateTime @default(now())
+
+  @@index([driverId, happenedAt])
+  @@map("fleet_transactions")
+}
+
+/// Условия работы из Fleet («Artax pro», «2%», «Штатный 3,5» и т. п.).
+///
+/// Fleet отдаёт только идентификатор, название и флаг включённости — самой
+/// ставки комиссии в ответе нет, она зашита в название. Поэтому список
+/// синхронизируется из Fleet, а процент проставляет владелец парка в админке.
+/// Без ставки реферальный бонус по водителям этого условия не начисляется.
+model WorkRule {
+  id              String  @id @default(cuid())
+  fleetWorkRuleId String  @unique
+  name            String
+  isEnabled       Boolean @default(true)
+
+  /// Комиссия парка в basis points: 350 = 3,5%. Пусто — ставка не задана.
+  commissionBp Int?
+
+  updatedByAdminId String?
+  updatedByAdmin   AdminUser? @relation(fields: [updatedByAdminId], references: [id])
+  syncedAt         DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+
+  drivers Driver[]
+
+  @@map("work_rules")
+}
+
+/// Состояние синхронизации: когда последний раз удалось достучаться до Fleet
+/// и сколько ошибок подряд (после N минут молчания — уведомление владельцу).
+model FleetSyncState {
+  key                 String    @id
+  lastSuccessAt       DateTime?
+  lastAttemptAt       DateTime?
+  lastError           String?
+  consecutiveFailures Int       @default(0)
+  alertSentAt         DateTime?
+  updatedAt           DateTime  @updatedAt
+
+  @@map("fleet_sync_state")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Деньги: выплаты и журнал
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum PayoutStatus {
+  NEW
+  IN_PROGRESS
+  PAID
+  REJECTED
+}
+
+enum PayoutSource {
+  FLEET_BALANCE
+  PARK_FUNDS
+}
+
+enum PayoutMethod {
+  MANUAL_IDRAM
+  IDRAM_API
+  /// Наличными у оператора: кошелёк Idram есть не у каждого водителя.
+  /// Деньги выдаются на руки, а с баланса во Fleet списываются так же,
+  /// как при переводе, — разница только в способе передачи.
+  CASH
+}
+
+model Payout {
+  id       String       @id @default(cuid())
+  driverId String
+  driver   Driver       @relation(fields: [driverId], references: [id])
+  amount   Int
+  status   PayoutStatus @default(NEW)
+  source   PayoutSource @default(FLEET_BALANCE)
+  method   PayoutMethod @default(MANUAL_IDRAM)
+
+  /// Пусто у наличных выплат: переводить некуда, деньги выдаёт оператор.
+  payoutAccountId String?
+  payoutAccount   PayoutAccount? @relation(fields: [payoutAccountId], references: [id])
+
+  /// Ключ от клиента: повторное нажатие не создаёт вторую заявку.
+  idempotencyKey String @unique
+
+  /// Снимок расчёта на момент создания — чтобы в журнале было видно, почему
+  /// сумма была разрешена (баланс, заявки, бонусы во Fleet, резерв аренды).
+  availabilitySnapshot Json
+
+  createdAt       DateTime  @default(now())
+  takenAt         DateTime?
+  paidAt          DateTime?
+  rejectedAt      DateTime?
+  rejectionReason String?
+
+  operatorId String?
+  operator   AdminUser? @relation(fields: [operatorId], references: [id])
+
+  /// ID списания во Fleet. Уникален: одна выплата не спишется дважды.
+  fleetTxId         String?   @unique
+  /// ID перевода в Idram, когда включится автоматический режим.
+  externalTxId      String?   @unique
+  /// Когда запущен перевод в Idram. Ставится до запроса и не снимается,
+  /// если ответ не получен: Idram не отдаёт статус операции, и повтор был бы
+  /// вторым переводом. Снять может только оператор, сверившись с кабинетом.
+  transferStartedAt DateTime?
+
+  /// Для выплат из средств парка: закрыта ли она списанием во Fleet.
+  parkFundsSettledAt DateTime?
+
+  /// Автовыплата: прошла в пределах дневного лимита без оператора.
+  /// Если перевод не удался, флаг остаётся — по нему оператор видит,
+  /// что заявка застряла на автомате, а не ждала его с самого начала.
+  autoApproved Boolean @default(false)
+
+  ledgerEntries LedgerEntry[]
+
+  @@index([status, createdAt])
+  @@index([driverId, createdAt])
+  @@map("payouts")
+}
+
+enum WalletKind {
+  MONEY
+  BONUS
+}
+
+enum LedgerEntryType {
+  PAYOUT
+  PAYOUT_REVERSAL
+  BONUS_GRANT
+  BONUS_TRANSFER_TO_FLEET
+  BONUS_CANCEL
+  RENT_PAYMENT
+  RENT_CHARGE
+  OWNER_PAYOUT
+  PARK_FUNDS_ADVANCE
+  PARK_FUNDS_SETTLEMENT
+  CORRECTION
+}
+
+/// Внутренний журнал движений. Только добавление: ошибка исправляется
+/// записью CORRECTION, а не удалением (раздел 5 ТЗ).
+model LedgerEntry {
+  id     String          @id @default(cuid())
+  wallet WalletKind
+  type   LedgerEntryType
+  /// Со знаком: + начисление, − списание.
+  amount Int
+
+  driverId String?
+  driver   Driver?   @relation(fields: [driverId], references: [id])
+  ownerId  String?
+  owner    CarOwner? @relation(fields: [ownerId], references: [id])
+
+  payoutId      String?
+  payout        Payout?      @relation(fields: [payoutId], references: [id])
+  bonusId       String?
+  bonus         Bonus?       @relation(fields: [bonusId], references: [id])
+  rentPaymentId String?
+  rentPayment   RentPayment? @relation(fields: [rentPaymentId], references: [id])
+
+  idempotencyKey String  @unique
+  comment        String?
+
+  createdByAdminId String?
+  createdByAdmin   AdminUser? @relation(fields: [createdByAdminId], references: [id])
+  createdAt        DateTime   @default(now())
+
+  @@index([driverId, wallet, createdAt])
+  @@map("ledger_entries")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Бонусы
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum BonusStatus {
+  WAITING_CONDITION
+  ON_REVIEW
+  GRANTED
+  TRANSFERRED
+  CANCELLED
+}
+
+enum BonusType {
+  NEWCOMER_GIFT
+  REFERRAL
+  RATING
+  MANUAL
+}
+
+enum BonusUsage {
+  COMMISSION_ONLY
+  WITHDRAWABLE
+}
+
+model Bonus {
+  id       String      @id @default(cuid())
+  driverId String
+  driver   Driver      @relation(fields: [driverId], references: [id])
+  type     BonusType
+  status   BonusStatus @default(WAITING_CONDITION)
+  usage    BonusUsage  @default(WITHDRAWABLE)
+  amount   Int         @default(0)
+
+  /// Прогресс условия: «37 из 100 заказов».
+  progressCurrent Int @default(0)
+  progressTarget  Int @default(0)
+
+  /// Для бонусов, уже лежащих во Fleet с пометкой «не для вывода»:
+  /// сколько из них ещё не съедено комиссиями. Эта сумма вычитается
+  /// из «Доступно к выводу».
+  fleetHeldRemaining Int @default(0)
+
+  reason       String?
+  cancelReason String?
+
+  referralId     String?
+  referral       Referral?     @relation(fields: [referralId], references: [id])
+  ratingResultId String?       @unique
+  ratingResult   RatingResult? @relation(fields: [ratingResultId], references: [id])
+
+  reviewedByAdminId String?
+  reviewedByAdmin   AdminUser? @relation(fields: [reviewedByAdminId], references: [id])
+
+  grantedAt      DateTime?
+  transferredAt  DateTime?
+  cancelledAt    DateTime?
+  /// ID начисления во Fleet — защита от двойного перечисления.
+  fleetTxId      String?   @unique
+  idempotencyKey String?   @unique
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  ledgerEntries LedgerEntry[]
+
+  @@index([driverId, status])
+  @@index([status, type])
+  @@map("bonuses")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Рефералы
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum ReferralStatus {
+  REGISTERING
+  ON_LINE
+  CONDITION_MET
+  REWARDED
+  EXPIRED
+  BLOCKED
+}
+
+model Referral {
+  id         String @id @default(cuid())
+  referrerId String
+  referrer   Driver @relation("ReferralReferrer", fields: [referrerId], references: [id])
+  /// Один водитель может быть приглашённым только один раз.
+  friendId   String @unique
+  friend     Driver @relation("ReferralFriend", fields: [friendId], references: [id])
+
+  code   String
+  status ReferralStatus @default(REGISTERING)
+
+  /// Сколько зачтённых заказов друга уже есть и сколько нужно.
+  ordersCounted Int @default(0)
+  ordersTarget  Int @default(100)
+  /// Накопленная комиссия парка с заказов друга — будущий бонус пригласившего.
+  accruedBonus  Int @default(0)
+
+  startedAt DateTime  @default(now())
+  expiresAt DateTime?
+
+  /// Совпадения, подсвеченные оператору. Пока флаги есть — бонус заблокирован.
+  fraudFlags        String[]   @default([])
+  reviewedByAdminId String?
+  reviewedByAdmin   AdminUser? @relation(fields: [reviewedByAdminId], references: [id])
+  reviewedAt        DateTime?
+  blockedReason     String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  bonuses Bonus[]
+
+  @@index([referrerId, status])
+  @@map("referrals")
+}
+
+/// Код из ссылки сохраняется при первом открытии бота — ещё до регистрации.
+/// Сменить его можно только до первого заказа (пункт ТЗ 6.1).
+model ReferralCodeClaim {
+  telegramId BigInt    @id
+  code       String
+  claimedAt  DateTime  @default(now())
+  lockedAt   DateTime?
+
+  @@map("referral_code_claims")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Рейтинг и гонка
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum RatingPeriodType {
+  WEEK
+  MONTH
+}
+
+enum RatingNomination {
+  MOST_ORDERS
+  BEST_RATING
+  NEWCOMER
+  GROWTH
+  RECRUITER_OF_MONTH
+}
+
+enum League {
+  FULL_DAY
+  PART_TIME
+}
+
+model RatingPeriod {
+  id          String           @id @default(cuid())
+  type        RatingPeriodType
+  startsAt    DateTime
+  endsAt      DateTime
+  finalizedAt DateTime?
+  createdAt   DateTime         @default(now())
+
+  results RatingResult[]
+
+  @@unique([type, startsAt])
+  @@map("rating_periods")
+}
+
+model RatingResult {
+  id         String           @id @default(cuid())
+  periodId   String
+  period     RatingPeriod     @relation(fields: [periodId], references: [id])
+  driverId   String
+  driver     Driver           @relation(fields: [driverId], references: [id])
+  nomination RatingNomination
+  league     League?
+
+  place             Int
+  /// Значение метрики номинации: заказы, оценка, прирост в процентах.
+  metricValue       Float
+  awardAmount       Int        @default(0)
+  /// Награду подтверждает оператор, потом она становится бонусом.
+  approvedByAdminId String?
+  approvedByAdmin   AdminUser? @relation(fields: [approvedByAdminId], references: [id])
+  approvedAt        DateTime?
+  /// Почему награда не начислена (низкая оценка, жалоба).
+  skipReason        String?
+
+  createdAt DateTime @default(now())
+
+  bonus Bonus?
+
+  @@unique([periodId, nomination, league, driverId])
+  @@index([periodId, nomination, place])
+  @@map("rating_results")
+}
+
+enum RaceInviteStatus {
+  /// В резерве: отобран, но приглашение пока не отправлено.
+  QUEUED
+  INVITED
+  ACCEPTED
+  DECLINED
+  EXPIRED
+}
+
+model RaceEvent {
+  id        String    @id @default(cuid())
+  /// Первое число месяца, к которому относится гонка.
+  month     DateTime  @db.Date
+  heldAt    DateTime?
+  place     String?
+  videoUrl  String?
+  /// Раз в квартал — финал среди победителей месяцев.
+  isFinal   Boolean   @default(false)
+  createdAt DateTime  @default(now())
+
+  /// Чемпион: у него появляется значок в профиле и в рейтинге.
+  winnerDriverId String?
+  winner         Driver? @relation("RaceWinner", fields: [winnerDriverId], references: [id])
+
+  invites RaceInvite[]
+
+  @@unique([month, isFinal])
+  @@map("race_events")
+}
+
+model RaceInvite {
+  id         String           @id @default(cuid())
+  raceId     String
+  race       RaceEvent        @relation(fields: [raceId], references: [id])
+  driverId   String
+  driver     Driver           @relation(fields: [driverId], references: [id])
+  status     RaceInviteStatus @default(INVITED)
+  /// Очередь: при отказе приглашение уходит следующему.
+  queueOrder Int
+
+  /// Согласие на съёмку и правила безопасности — без него участия нет.
+  consentAt   DateTime?
+  respondedAt DateTime?
+  expiresAt   DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@unique([raceId, driverId])
+  @@map("race_invites")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Аренда
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum RentPeriod {
+  DAY
+  WEEK
+}
+
+enum RentContractStatus {
+  DRAFT
+  ACTIVE
+  FINISHED
+  CANCELLED
+}
+
+enum RentInvoiceStatus {
+  OPEN
+  PARTIALLY_PAID
+  PAID
+  OVERDUE
+  WRITTEN_OFF
+}
+
+/// Договор заключают водитель и владелец машины; парк только ведёт учёт
+/// и принимает оплату с баланса водителя (раздел 8 ТЗ).
+model RentContract {
+  id       String             @id @default(cuid())
+  carId    String
+  car      Car                @relation(fields: [carId], references: [id])
+  ownerId  String
+  owner    CarOwner           @relation(fields: [ownerId], references: [id])
+  driverId String
+  driver   Driver             @relation(fields: [driverId], references: [id])
+  status   RentContractStatus @default(DRAFT)
+
+  amount        Int
+  period        RentPeriod @default(DAY)
+  /// Сколько часов после начала периода даётся на оплату.
+  dueHours      Int        @default(24)
+  startsAt      DateTime
+  endsAt        DateTime?
+  /// Процент парка с аренды для этого договора; пусто — берём общий по умолчанию.
+  parkPercentBp Int?
+
+  contractFileId   String?
+  createdByAdminId String?
+  createdByAdmin   AdminUser? @relation(fields: [createdByAdminId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  invoices  RentInvoice[]
+  handovers Handover[]
+
+  @@index([driverId, status])
+  @@index([ownerId, status])
+  @@map("rent_contracts")
+}
+
+/// Начисление аренды за период.
+model RentInvoice {
+  id                 String            @id @default(cuid())
+  contractId         String
+  contract           RentContract      @relation(fields: [contractId], references: [id])
+  periodStart        DateTime
+  periodEnd          DateTime
+  amountDue          Int
+  amountPaid         Int               @default(0)
+  status             RentInvoiceStatus @default(OPEN)
+  dueAt              DateTime
+  /// Чтобы не слать одно напоминание дважды.
+  reminderSentAt     DateTime?
+  overdueNotifiedAt  DateTime?
+  operatorNotifiedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  payments RentPayment[]
+
+  @@unique([contractId, periodStart])
+  @@index([status, dueAt])
+  @@map("rent_invoices")
+}
+
+/// Оплата аренды водителем — списание с баланса во Fleet по кнопке.
+/// Автосписания нет (раздел 8 ТЗ).
+///
+/// Запись создаётся ДО обращения к Fleet и считается состоявшейся только
+/// когда проставлен fleetTxId. Если связь оборвалась между списанием и
+/// ответом, фоновая задача повторяет списание с тем же externalRef —
+/// Fleet по нему не спишет второй раз, а мы дозаписываем результат.
+model RentPayment {
+  id        String      @id @default(cuid())
+  invoiceId String
+  invoice   RentInvoice @relation(fields: [invoiceId], references: [id])
+  driverId  String
+  driver    Driver      @relation(fields: [driverId], references: [id])
+  amount    Int
+  /// Доля парка с этой оплаты; владельцу машины уходит amount − parkFee.
+  parkFee   Int         @default(0)
+
+  idempotencyKey String    @unique
+  fleetTxId      String?   @unique
+  createdAt      DateTime  @default(now())
+  /// Пусто, пока списание во Fleet не подтверждено.
+  paidAt         DateTime?
+  lastError      String?
+
+  /// Выплата владельцу, в которую вошла эта оплата.
+  ownerPayoutId String?
+  ownerPayout   OwnerPayout? @relation(fields: [ownerPayoutId], references: [id])
+
+  ledgerEntries LedgerEntry[]
+
+  @@index([driverId, createdAt])
+  @@index([paidAt])
+  @@map("rent_payments")
+}
+
+enum OwnerPayoutStatus {
+  PENDING
+  PAID
+  CANCELLED
+}
+
+/// Выплата владельцу машины: оплаченная аренда минус процент парка.
+/// Переводит оператор и отмечает в админке.
+model OwnerPayout {
+  id          String            @id @default(cuid())
+  ownerId     String
+  owner       CarOwner          @relation(fields: [ownerId], references: [id])
+  amount      Int
+  parkFee     Int               @default(0)
+  status      OwnerPayoutStatus @default(PENDING)
+  periodStart DateTime
+  periodEnd   DateTime
+  note        String?
+
+  paidByAdminId  String?
+  paidByAdmin    AdminUser? @relation(fields: [paidByAdminId], references: [id])
+  paidAt         DateTime?
+  idempotencyKey String?    @unique
+  createdAt      DateTime   @default(now())
+
+  /// Какие оплаты аренды вошли в эту выплату — чтобы не выплатить их дважды.
+  payments RentPayment[]
+
+  @@index([ownerId, status])
+  @@map("owner_payouts")
+}
+
+enum HandoverKind {
+  PICKUP
+  RETURN
+}
+
+/// Фото машины при выдаче и возврате: все стороны, салон, пробег.
+model Handover {
+  id                 String       @id @default(cuid())
+  contractId         String
+  contract           RentContract @relation(fields: [contractId], references: [id])
+  driverId           String
+  driver             Driver       @relation(fields: [driverId], references: [id])
+  kind               HandoverKind
+  odometer           Int?
+  comment            String?
+  /// Владелец подтверждает, что принял машину в таком виде.
+  confirmedByOwnerAt DateTime?
+  createdAt          DateTime     @default(now())
+
+  photos MediaFile[]
+
+  @@index([contractId, kind])
+  @@map("handovers")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Админка, настройки, журнал
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum AdminRole {
+  OPERATOR
+  PARK_OWNER
+}
+
+model AdminUser {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  passwordHash String
+  fullName     String
+  role         AdminRole @default(OPERATOR)
+  isActive     Boolean   @default(true)
+
+  /// Вход с двухфакторной проверкой (раздел 9 ТЗ). Секрет зашифрован.
+  totpSecretEncrypted String?
+  totpEnabledAt       DateTime?
+
+  lastLoginAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  payoutAccountsCreated PayoutAccount[]
+  payoutsHandled        Payout[]
+  applicationsReviewed  Application[]
+  bonusesReviewed       Bonus[]
+  referralsReviewed     Referral[]
+  ratingsApproved       RatingResult[]
+  ledgerEntries         LedgerEntry[]
+  rentContracts         RentContract[]
+  ownerPayouts          OwnerPayout[]
+  settingsChanged       Setting[]
+  broadcasts            Broadcast[]
+  workRulesUpdated      WorkRule[]
+
+  @@map("admin_users")
+}
+
+/// Настройки парка: все суммы, пороги и сроки из ТЗ. Значения по умолчанию —
+/// в packages/shared/src/settings.ts, сид наполняет эту таблицу из каталога.
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+
+  updatedByAdminId String?
+  updatedByAdmin   AdminUser? @relation(fields: [updatedByAdminId], references: [id])
+
+  @@map("settings")
+}
+
+enum AuditActorType {
+  DRIVER
+  CAR_OWNER
+  ADMIN
+  SYSTEM
+}
+
+/// Журнал: кто, когда, что, почему. Записи нельзя менять и удалять —
+/// запрет стоит на уровне базы (триггер в миграции), поля hash/prevHash
+/// образуют цепочку, по которой видно любую подмену.
+model AuditLog {
+  id        String         @id @default(cuid())
+  at        DateTime       @default(now())
+  actorType AuditActorType
+  actorId   String?
+  actorName String?
+
+  /// Например: PAYOUT_PAID, PAYOUT_ACCOUNT_CHANGED, BONUS_CANCELLED.
+  action     String
+  entityType String
+  entityId   String?
+  /// Короткое описание для списка в админке.
+  summary    String
+  /// Почему: причина отклонения, комментарий к смене реквизитов.
+  reason     String?
+  before     Json?
+  after      Json?
+  ip         String?
+
+  prevHash String?
+  hash     String  @unique
+
+  @@index([at])
+  @@index([entityType, entityId])
+  @@index([action, at])
+  @@map("audit_log")
+}
+
+/// Универсальный склад ключей идемпотентности для операций с деньгами.
+model IdempotencyRecord {
+  key          String   @id
+  scope        String
+  requestHash  String
+  responseJson Json?
+  createdAt    DateTime @default(now())
+
+  @@index([scope, createdAt])
+  @@map("idempotency_records")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Уведомления
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum NotificationTopic {
+  MONEY
+  RENT
+  BONUS
+  REFERRAL
+  RATING
+  RACE
+  SYSTEM
+  BROADCAST
+}
+
+model Notification {
+  id          String            @id @default(cuid())
+  userId      String
+  user        User              @relation(fields: [userId], references: [id])
+  topic       NotificationTopic
+  /// Ключ из locales/*.json — текст берётся на языке получателя.
+  templateKey String
+  params      Json?
+
+  sentAt            DateTime?
+  telegramMessageId BigInt?
+  error             String?
+  createdAt         DateTime  @default(now())
+
+  @@index([userId, createdAt])
+  @@index([sentAt])
+  @@map("notifications")
+}
+
+/// Отключить можно всё, кроме MONEY и RENT (раздел 10 ТЗ).
+model NotificationPreference {
+  userId  String
+  topic   NotificationTopic
+  enabled Boolean           @default(true)
+  user    User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, topic])
+  @@map("notification_preferences")
+}
+
+model Broadcast {
+  id          String    @id @default(cuid())
+  adminId     String
+  admin       AdminUser @relation(fields: [adminId], references: [id])
+  /// Тексты по языкам: { "hy": "...", "ru": "...", "en": "..." }
+  texts       Json
+  /// Кому: фильтр по статусу, лиге, наличию аренды и т. п.
+  audience    Json
+  sentCount   Int       @default(0)
+  failedCount Int       @default(0)
+  startedAt   DateTime  @default(now())
+  finishedAt  DateTime?
+
+  @@map("broadcasts")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Доска объявлений об аренде
+//
+// Парк здесь не участник, а площадка: люди находят друг друга и договариваются
+// сами. Поэтому ни сумм к оплате, ни договоров, ни статусов сделки — только
+// объявление, фотографии и способ связаться. Деньги через нас не идут,
+// и ответственности за сделку парк не несёт.
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum ListingKind {
+  /// «Сдаю машину».
+  OFFER
+  /// «Ищу машину».
+  WANTED
+}
+
+enum ListingPeriod {
+  DAY
+  WEEK
+  MONTH
+}
+
+enum ListingStatus {
+  ACTIVE
+  /// Закрыто автором: машина сдана или больше не нужна.
+  CLOSED
+  /// Скрыто оператором по жалобе.
+  HIDDEN
+}
+
+model Listing {
+  id       String        @id @default(cuid())
+  kind     ListingKind
+  status   ListingStatus @default(ACTIVE)
+  authorId String
+  author   User          @relation(fields: [authorId], references: [id])
+
+  brand String?
+  model String?
+  year  Int?
+
+  /// Цена в драмах за период. У «ищу машину» может отсутствовать.
+  price       Int?
+  pricePeriod ListingPeriod @default(DAY)
+
+  /// Условия своими словами: залог, пробег, кто платит за мойку.
+  terms String
+  city  String?
+
+  /// Способы связи. Каждый по желанию, но хотя бы один обязателен —
+  /// объявление, по которому нельзя связаться, бесполезно. Проверяется
+  /// на сервере, а не только в форме.
+  ///
+  /// Telegram берётся из профиля автора и работает только при заполненном
+  /// username: ссылку вида t.me/<username> иначе не составить.
+  contactTelegram Boolean @default(false)
+  contactWhatsapp String?
+  contactPhone    String?
+
+  /// Объявления не живут вечно: иначе доска зарастает сданными машинами.
+  expiresAt    DateTime
+  closedAt     DateTime?
+  /// Что ответить автору, если объявление скрыл оператор.
+  hiddenReason String?
+
+  viewsCount Int @default(0)
+
+  photos  ListingPhoto[]
+  reports ListingReport[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([kind, status, createdAt])
+  @@index([authorId])
+  @@map("listings")
+}
+
+model ListingPhoto {
+  id        String  @id @default(cuid())
+  listingId String
+  listing   Listing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  /// Путь в хранилище, а не полный адрес: хранилище может смениться.
+  path      String
+  sortOrder Int     @default(0)
+
+  createdAt DateTime @default(now())
+
+  @@index([listingId, sortOrder])
+  @@map("listing_photos")
+}
+
+model ListingReport {
+  id         String  @id @default(cuid())
+  listingId  String
+  listing    Listing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  reporterId String
+  reporter   User    @relation(fields: [reporterId], references: [id])
+  reason     String
+
+  resolvedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  /// Один человек — одна жалоба на объявление: иначе счётчик накручивается.
+  @@unique([listingId, reporterId])
+  @@index([resolvedAt])
+  @@map("listing_reports")
+}
+
+/// Код входа на сайт приложения. Приходит от бота в Telegram — туда,
+/// где номер уже подтверждён. Хранится только хэш: код из базы не прочитать.
+model WebLoginCode {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  codeHash  String
+  expiresAt DateTime
+  /// Неверные попытки. После пяти код сгорает: перебрать миллион
+  /// вариантов за пять попыток нельзя.
+  attempts  Int       @default(0)
+  usedAt    DateTime?
+  ip        String?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, createdAt])
+  @@index([ip, createdAt])
+  @@map("web_login_codes")
+}

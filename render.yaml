@@ -1,0 +1,179 @@
+# Деплой на Render: API и оба фронта одним blueprint.
+#
+# Файл лежит в корне репозитория не случайно: blueprint Render ищет
+# render.yaml именно там и в подпапку не заглядывает.
+#
+# Dashboard → New → Blueprint → указать репозиторий. Render прочитает этот
+# файл и создаст три сервиса сразу.
+#
+# Адреса сервисов нигде не вписываются руками: Render подставляет их друг
+# другу через fromService. Это не косметика — именно на ручном переносе
+# адреса ломался вход, причём молча.
+#
+# Про бесплатный тариф честно: API засыпает после 15 минут простоя, первый
+# запрос после сна идёт ~минуту. Пока сервис спит, не выполняются фоновые
+# задачи: не начисляется аренда, не уходят напоминания об оплате, не
+# подводятся итоги недели. Лечится будильником из deploy/keepalive-worker.
+# Статика (оба фронта) не засыпает и часов не тратит.
+
+services:
+  # ── API ────────────────────────────────────────────────────────────────
+  - type: web
+    name: artax-api
+    runtime: node
+    plan: free
+    region: frankfurt
+    healthCheckPath: /api/health
+    # --include=dev обязателен: при NODE_ENV=production npm по умолчанию
+    # пропускает devDependencies, а в них лежат tsc, nest и prisma —
+    # без них сборка падает на «nest: not found».
+    buildCommand: npm ci --include=dev && npm run build -w @artax/shared && npx prisma generate --schema apps/api/prisma/schema.prisma && npm run build -w @artax/api
+    startCommand: npx prisma migrate deploy --schema apps/api/prisma/schema.prisma && node apps/api/dist/main.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TZ
+        value: Asia/Yerevan
+      - key: FLEET_PROVIDER
+        value: yandex
+      # Переводы через Idram. Без IDRAM_SOURCE_ACCOUNT и IDRAM_SECRET_KEY
+      # в Environment сервер не запустится — так и задумано: молча работать
+      # без ключей хуже. Деньги при этом не двигаются, пока в админке
+      # не выключен тестовый режим Idram.
+      - key: PAYOUT_PROVIDER
+        value: idram
+      # Фотографии объявлений: диск у бесплатного тарифа временный, всё
+      # лежащее рядом с приложением исчезает при каждом обновлении.
+      - key: STORAGE_DRIVER
+        value: supabase
+      - key: SUPABASE_URL
+        value: https://YOUR-PROJECT.supabase.co
+      # Render по умолчанию берёт свежую LTS; фиксируем, чтобы сборка
+      # не сломалась сама по себе в день выхода новой версии.
+      - key: NODE_VERSION
+        value: '22'
+      # Адреса сервисов. Вписаны явно, и это не лень: fromService с
+      # property: host отдаёт имя во внутренней сети («artax-api»), а не
+      # публичный домен. С ним вебхук уезжал на несуществующий адрес,
+      # а CORS отклонял собственные фронты — и всё это молча.
+      # Адреса на Render не меняются, так что явные значения тут надёжнее.
+      - key: API_PUBLIC_URL
+        value: https://your-api.onrender.com
+      - key: MINIAPP_URL
+        value: https://your-miniapp.onrender.com
+      - key: ADMIN_URL
+        value: https://your-admin.onrender.com
+      # Остальное задаётся в интерфейсе Render как секреты:
+      #   DATABASE_URL          — Session pooler из Supabase (порт 5432)
+      #   DIRECT_URL            — та же строка: миграции идут через неё
+      #   JWT_SECRET            — 32 случайных байта в hex
+      #   DATA_ENCRYPTION_KEY   — тот же, что в локальном .env, иначе
+      #                           уже зашифрованные телефоны не прочитать
+      #   TELEGRAM_BOT_TOKEN    — токен бота
+      #   TELEGRAM_BOT_USERNAME — адрес бота без @
+      #   TELEGRAM_WEBHOOK_SECRET — 32 случайных байта в hex
+      #   FLEET_PARK_ID, FLEET_API_KEY
+      #   SUPABASE_SERVICE_KEY  — ключ service_role из Supabase,
+      #                           Settings → API keys → Reveal
+      #   BOOTSTRAP_OWNER_EMAIL, BOOTSTRAP_OWNER_PASSWORD — вход в админку
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_URL
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: DATA_ENCRYPTION_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_BOT_USERNAME
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        sync: false
+      - key: FLEET_PARK_ID
+        sync: false
+      - key: FLEET_API_KEY
+        sync: false
+      # Ключ service_role: полный доступ к базе в обход ограничений.
+      # Поэтому только здесь, в интерфейсе, и никогда в репозитории.
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      # Idram: кошелёк парка и секрет подписи переводов.
+      - key: IDRAM_SOURCE_ACCOUNT
+        sync: false
+      - key: IDRAM_SECRET_KEY
+        sync: false
+      - key: BOOTSTRAP_OWNER_EMAIL
+        sync: false
+      - key: BOOTSTRAP_OWNER_PASSWORD
+        sync: false
+
+  # ── Мини-апп водителя ──────────────────────────────────────────────────
+  - type: web
+    name: artax-miniapp
+    runtime: static
+    buildCommand: npm ci --include=dev && npm run build -w @artax/shared && npm run build -w @artax/miniapp
+    staticPublishPath: ./apps/miniapp/dist
+    pullRequestPreviewsEnabled: false
+    # Приложение одностраничное: любой путь отдаём index.html, маршрут
+    # разбирает уже сам фронтенд. Без этого прямые ссылки дают 404.
+    # Файлы сборки с хэшем в имени не меняются никогда — телефон и браузер
+    # запоминают их на год и не качают при каждом открытии (раньше это
+    # съедало бесплатный трафик Render). index.html, sw.js и манифест —
+    # всегда свежие, чтобы новая версия доходила сразу после выкладки.
+    headers:
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable
+      - path: /index.html
+        name: Cache-Control
+        value: no-cache
+      - path: /sw.js
+        name: Cache-Control
+        value: no-cache
+      - path: /manifest.webmanifest
+        name: Cache-Control
+        value: no-cache
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      # Публичный адрес API, а не fromService: тот отдал бы внутреннее имя,
+      # и фронт стучался бы в никуда.
+      - key: VITE_API_URL
+        value: https://your-api.onrender.com
+
+  # ── Админка ────────────────────────────────────────────────────────────
+  - type: web
+    name: artax-admin
+    runtime: static
+    buildCommand: npm ci --include=dev && npm run build -w @artax/shared && npm run build -w @artax/admin
+    staticPublishPath: ./apps/admin/dist
+    pullRequestPreviewsEnabled: false
+    # Файлы сборки с хэшем в имени не меняются никогда — телефон и браузер
+    # запоминают их на год и не качают при каждом открытии (раньше это
+    # съедало бесплатный трафик Render). index.html, sw.js и манифест —
+    # всегда свежие, чтобы новая версия доходила сразу после выкладки.
+    headers:
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable
+      - path: /index.html
+        name: Cache-Control
+        value: no-cache
+      - path: /sw.js
+        name: Cache-Control
+        value: no-cache
+      - path: /manifest.webmanifest
+        name: Cache-Control
+        value: no-cache
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      # Публичный адрес API, а не fromService: тот отдал бы внутреннее имя,
+      # и фронт стучался бы в никуда.
+      - key: VITE_API_URL
+        value: https://your-api.onrender.com
